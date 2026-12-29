@@ -4,6 +4,7 @@ import type { SavedMultipartFile } from '@fastify/multipart'
 import { Errors } from '../../common/http/errors.js'
 import { sendOk, sendCreated, sendNoContent } from '../../common/http/reply.js'
 import { writeAudit } from '../../common/audit.js'
+import { fingerprint, inTurn } from '../../common/utils/idempotency.js'
 import {
   convertVideo, convertPhoto, receivingDir, getVideoUrl, deleteVideo, VideoTrackLostError, PhotoUnreadableError,
 } from '../../services/video.service.js'
@@ -232,11 +233,48 @@ export async function createMyWorkoutSet(this: FastifyInstance, request: Fastify
     await this.prisma.user.update({ where: { id: user.id }, data: { postToTelegram } })
   }
 
+  // Тот же подход приходит второй раз, когда связь обрывается раньше ответа: браузер повторяет
+  // запрос сам, человек — кнопкой «Повторить отправку». Второй раз не записываем, а отвечаем уже
+  // записанным подходом. Вместе с файлом сверяем и результат: тот же ролик с другим числом — это
+  // исправление, а не повтор.
+  const set = { userId: payload.sub, exerciseId, performedOn, repetitions, freeName, freeResult }
+  const contentHash = await fingerprint(files.map((f) => f.filepath))
+  return inTurn(`${payload.sub}:${contentHash}`, async () => {
+    const recorded = await this.prisma.workoutSet.findFirst({ where: { ...set, contentHash, deletedAt: null } })
+    if (!recorded) {
+      return recordSet(this, request, reply, {
+        set: { ...set, note }, files, contentHash, isPhoto, free, receiveMs, postToTelegram,
+      })
+    }
+
+    request.log.info({ workoutSetId: recorded.id }, 'Workout set arrived again, answered with the recorded one')
+    // Библиотека удаляет временные файлы, только когда ответ дошёл, а связь могла оборваться и
+    // на этот раз. Список обнуляем, чтобы она не искала уже удалённое.
+    await request.cleanRequestFiles()
+    request.tmpUploads = null
+    return sendOk(reply, { ...toDto(recorded), week: weekKey(performedOn) })
+  })
+}
+
+/** Записывает подход и обрабатывает его файлы. Сорвалось — не остаётся ни записи, ни файлов. */
+async function recordSet(
+  app: FastifyInstance,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  { set, files, contentHash, isPhoto, free, receiveMs, postToTelegram }: {
+    set: Pick<WorkoutSet, 'userId' | 'exerciseId' | 'performedOn' | 'repetitions' | 'note' | 'freeName' | 'freeResult'>
+    files: SavedMultipartFile[]
+    contentHash: string
+    isPhoto: boolean
+    free: boolean
+    receiveMs: number
+    postToTelegram: boolean
+  },
+) {
   // Сначала запись, потом файл: имя файла привязано к id подхода.
-  const created = await this.prisma.workoutSet.create({
+  const created = await app.prisma.workoutSet.create({
     data: {
-      userId: payload.sub, exerciseId, performedOn, repetitions, note, freeName, freeResult,
-      videoUrl: '', mediaKind: isPhoto ? 'photo' : 'video',
+      ...set, videoUrl: '', mediaKind: isPhoto ? 'photo' : 'video',
       // Срок хранения не проставляем: видео храним бессрочно, место расширяем по мере роста.
       // Поле оставлено на случай, если политика хранения понадобится позже.
     },
@@ -245,21 +283,23 @@ export async function createMyWorkoutSet(this: FastifyInstance, request: Fastify
   // Готовые файлы: если дальше что-то сорвётся, их надо стереть вместе с записью.
   const produced: string[] = []
   try {
+    // Отпечаток записывается вместе с готовым файлом, а не сразу: по нему подход считается
+    // записанным, и оборвись обработка перезапуском сайта — повтор должен записаться заново.
     let saved: WorkoutSet
     if (isPhoto) {
       const urls: string[] = []
-      for (const photo of photos) {
+      for (const photo of files) {
         const meta = await convertPhoto(photo.filepath, created.id)
         produced.push(meta.fileName)
         urls.push(getVideoUrl(meta.fileName))
         request.log.info(
-          { workoutSetId: created.id, photo: urls.length, of: photos.length, receiveMs, ...meta.stats },
+          { workoutSetId: created.id, photo: urls.length, of: files.length, receiveMs, ...meta.stats },
           'Workout photo processed',
         )
       }
-      saved = await this.prisma.workoutSet.update({
+      saved = await app.prisma.workoutSet.update({
         where: { id: created.id },
-        data:  { videoUrl: urls[0], photoUrls: urls },
+        data:  { videoUrl: urls[0], photoUrls: urls, contentHash },
       })
     } else {
       const meta = await convertVideo(files[0].filepath, created.id, receiveMs)
@@ -267,30 +307,30 @@ export async function createMyWorkoutSet(this: FastifyInstance, request: Fastify
       // Отправка с телефона обрывается на молчаливом ожидании ответа, поэтому в логе нужны
       // обе половины: сколько шло тело запроса и сколько после этого работал ffmpeg.
       request.log.info({ workoutSetId: created.id, ...meta.stats }, 'Workout video processed')
-      saved = await this.prisma.workoutSet.update({
+      saved = await app.prisma.workoutSet.update({
         where: { id: created.id },
-        data:  { videoUrl: getVideoUrl(meta.fileName), videoDurationSec: meta.durationSec },
+        data:  { videoUrl: getVideoUrl(meta.fileName), videoDurationSec: meta.durationSec, contentHash },
       })
     }
 
     // Команду записывать некуда и незачем: состав недели — чистая функция от уровней,
     // он считается при показе таблицы и нигде не хранится (см. weeklyTeam.service).
-    const week = weekKey(performedOn)
+    const week = weekKey(set.performedOn)
 
     // Записали задним числом в уже закрытую неделю — её таблица изменилась, значит и медали
     // за неё могли перейти к другим. Внутри для текущей недели это пустая операция, так что
     // обычную запись «сегодняшним днём» вызов не задерживает.
-    if (!free) await settleAwardsAround(this, request, exerciseId, performedOn)
+    if (!free) await settleAwardsAround(app, request, set.exerciseId, set.performedOn)
 
-    if (postToTelegram) await queueSetPost(this.prisma, request.log, saved.id)
+    if (postToTelegram) await queueSetPost(app.prisma, request.log, saved.id)
     // Отметки уже выложенных подходов могли смениться: этот, например, забрал у одного из них
     // «лучший за неделю».
-    await queuePostsRefresh(this.prisma, request.log, saved)
+    await queuePostsRefresh(app.prisma, request.log, saved)
 
     return sendCreated(reply, { ...toDto(saved), week })
   } catch (err) {
     // Подход без видео существовать не должен — откатываем запись и то, что успели сохранить.
-    await this.prisma.workoutSet.delete({ where: { id: created.id } }).catch(() => {})
+    await app.prisma.workoutSet.delete({ where: { id: created.id } }).catch(() => {})
     for (const fileName of produced) await deleteVideo(fileName).catch(() => {})
     if (err instanceof Error && err.message === 'FILE_TOO_LARGE') {
       return reply.status(413).send({
@@ -298,7 +338,7 @@ export async function createMyWorkoutSet(this: FastifyInstance, request: Fastify
       })
     }
     if (err instanceof PhotoUnreadableError) {
-      request.log.warn({ workoutSetId: created.id, mimetypes: photos.map((p) => p.mimetype) }, 'Workout photo unreadable')
+      request.log.warn({ workoutSetId: created.id, mimetypes: files.map((p) => p.mimetype) }, 'Workout photo unreadable')
       return reply.status(422).send({
         status: 422, code: 'PHOTO_UNREADABLE',
         detail: 'Не получилось открыть фото. Пришлите его в JPEG или PNG — например, снимком экрана.',

@@ -238,6 +238,10 @@ model WorkoutSet {
   /// Все фото подхода по порядку, от одного до десяти; первое же лежит и в videoUrl, чтобы
   /// всё, что знает про один файл, продолжало работать. У видео список пуст.
   photoUrls        String[]  @default([]) @map("photo_urls")
+  /// Отпечаток присланных файлов (SHA-256), снятый до обработки. По нему сервер узнаёт подход,
+  /// пришедший второй раз, и не записывает его снова (см. createMyWorkoutSet). Появляется вместе
+  /// с готовым файлом. Пусто — подход записан раньше, чем отпечатки стали хранить.
+  contentHash      String?   @map("content_hash") @db.VarChar(64)
   videoDurationSec Int?      @map("video_duration_sec")
   videoUploadedAt  DateTime  @default(now()) @map("video_uploaded_at") @db.Timestamptz
   /// Видео лучшего подхода недели хранится бессрочно, остальные подчищаются по сроку.
